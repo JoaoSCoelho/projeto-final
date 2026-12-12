@@ -1,5 +1,14 @@
 import { ClockTransition } from "./types";
 
+function assertNonNegativeInt(value: unknown, fieldName: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new Error(
+      `${fieldName} deve ser um inteiro não negativo (recebido: ${String(value)})`
+    );
+  }
+  return value;
+}
+
 /**
  * Implementação dos Relógios Lógicos de Lamport e Vetoriais em TypeScript.
  *
@@ -25,7 +34,14 @@ export class LogicalClocks {
     private readonly processIndex: number,
     private readonly totalProcesses: number = 3
   ) {
-    if (processIndex < 0 || processIndex >= totalProcesses) {
+    if (!Number.isInteger(totalProcesses) || totalProcesses < 1) {
+      throw new Error(`totalProcesses (${totalProcesses}) deve ser >= 1`);
+    }
+    if (
+      !Number.isInteger(processIndex) ||
+      processIndex < 0 ||
+      processIndex >= totalProcesses
+    ) {
       throw new Error(
         `processIndex (${processIndex}) inválido para totalProcesses=${totalProcesses}`
       );
@@ -89,21 +105,28 @@ export class LogicalClocks {
     receivedLamport: number,
     receivedVector: number[]
   ): ClockTransition {
-    if (receivedVector.length !== this.totalProcesses) {
+    const validatedLamport = assertNonNegativeInt(
+      receivedLamport,
+      "receivedLamport"
+    );
+    if (!Array.isArray(receivedVector) || receivedVector.length !== this.totalProcesses) {
       throw new Error(
-        `Tamanho do vetor recebido (${receivedVector.length}) difere de ${this.totalProcesses}`
+        `Tamanho do vetor recebido (${Array.isArray(receivedVector) ? receivedVector.length : "inválido"}) difere de ${this.totalProcesses}`
       );
     }
+    const validatedVector = receivedVector.map((v, idx) =>
+      assertNonNegativeInt(v, `receivedVector[${idx}]`)
+    );
 
     const lamportBefore = this.lamport;
     const vectorBefore = [...this.vector];
 
     // Regra de Lamport: L_i = max(L_i, L_m) + 1
-    this.lamport = Math.max(this.lamport, receivedLamport) + 1;
+    this.lamport = Math.max(this.lamport, validatedLamport) + 1;
 
     // Regra Vetorial: V_i[k] = max(V_i[k], V_m[k]) para todo k
     for (let k = 0; k < this.totalProcesses; k++) {
-      this.vector[k] = Math.max(this.vector[k], Number(receivedVector[k]));
+      this.vector[k] = Math.max(this.vector[k], validatedVector[k]);
     }
 
     // Incrementa a própria posição: V_i[i] = V_i[i] + 1

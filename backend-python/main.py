@@ -1,5 +1,5 @@
 """
-Microsserviço Distribuído em Python com MQTT (Eclipse Mosquitto Público)
+Microsserviço Distribuído em Python com MQTT (Eclipse Mosquitto)
 e Relógios Lógicos (Lamport + Vetorial).
 
 Pode atuar como qualquer processo P_i (ex.: P1 = Sensor Ambiental, P2 = Atuador de Controle),
@@ -11,10 +11,8 @@ import json
 import os
 import random
 import signal
-import sys
 import threading
-import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 import uuid
 
 import paho.mqtt.client as mqtt
@@ -45,8 +43,8 @@ class DistributedPythonNode:
             "PROCESS_NAME", default_names.get(self.process_id, f"Nó {self.process_id} (Python)")
         )
 
-        self.broker_host: str = os.getenv("MQTT_BROKER_HOST", "test.mosquitto.org")
-        self.fallback_broker_host: str = os.getenv("MQTT_FALLBACK_HOST", "broker.emqx.io")
+        self.broker_host: str = os.getenv("MQTT_BROKER_HOST", "test.mosquitto.org").strip()
+        self.fallback_broker_host: str = os.getenv("MQTT_FALLBACK_HOST", "").strip()
         self.broker_port: int = int(os.getenv("MQTT_BROKER_PORT", "1883"))
         self.active_broker_host: str = self.broker_host
         self.topic_prefix: str = os.getenv(
@@ -71,6 +69,9 @@ class DistributedPythonNode:
         )
         # Lock de operação para serializar atualização do relógio + publicação/log
         self._op_lock = threading.Lock()
+        self._timers_lock = threading.Lock()
+        self._pending_timers: Set[threading.Timer] = set()
+        self._epoch: int = 0
         self._stop_event = threading.Event()
         self._connected = False
 
@@ -92,6 +93,32 @@ class DistributedPythonNode:
         self.client.on_connect = self._on_connect
         self.client.on_disconnect = self._on_disconnect
         self.client.on_message = self._on_message
+
+    # -------------------------------------------------------------------------
+    # Gerenciamento de Timers Pendentes (evita vazamento pós-reset)
+    # -------------------------------------------------------------------------
+    def _cancel_pending_timers(self) -> None:
+        with self._timers_lock:
+            for timer in list(self._pending_timers):
+                timer.cancel()
+            self._pending_timers.clear()
+
+    def _register_timer(self, delay_sec: float, fn: Any, args: tuple) -> None:
+        timer_holder: Dict[str, Optional[threading.Timer]] = {"timer": None}
+
+        def wrapped() -> None:
+            with self._timers_lock:
+                t = timer_holder["timer"]
+                if t is not None:
+                    self._pending_timers.discard(t)
+            fn(*args)
+
+        timer = threading.Timer(delay_sec, wrapped)
+        timer.daemon = True
+        timer_holder["timer"] = timer
+        with self._timers_lock:
+            self._pending_timers.add(timer)
+        timer.start()
 
     # -------------------------------------------------------------------------
     # Geração de mensagens temáticas simples de IoT para facilitar entendimento
@@ -143,7 +170,7 @@ class DistributedPythonNode:
     # -------------------------------------------------------------------------
     def execute_internal_event(self, description: Optional[str] = None) -> Dict[str, Any]:
         """1. Evento Interno: processamento local sem comunicação externa."""
-        content = description or self._sample_internal_description()
+        content = (description or "").strip() or self._sample_internal_description()
         with self._op_lock:
             transition = self.clocks.on_internal_event()
             event_log = self._build_event_record(
@@ -161,10 +188,31 @@ class DistributedPythonNode:
         target_id: Optional[str] = None,
         content: Optional[str] = None,
         simulated_delay_ms: Optional[int] = None,
-    ) -> Dict[str, Any]:
+        chain_action: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
         """2. Envio de Mensagem: unicast (para P_j) ou multicast (ALL)."""
+        if not self._connected:
+            print(
+                f"[{self.process_id}] Envio ignorado: cliente MQTT desconectado.",
+                flush=True,
+            )
+            return None
+
         resolved_target = (target_id or random.choice(self.other_process_ids + ["ALL"])).upper()
-        resolved_content = content or self._sample_message_content(resolved_target)
+        if resolved_target == self.process_id:
+            print(
+                f"[{self.process_id}] Envio ignorado: origem e destino iguais ({resolved_target}).",
+                flush=True,
+            )
+            return None
+        if resolved_target != "ALL" and resolved_target not in self.all_process_ids:
+            print(
+                f"[{self.process_id}] Envio ignorado: destino inválido ({resolved_target}).",
+                flush=True,
+            )
+            return None
+
+        resolved_content = (content or "").strip() or self._sample_message_content(resolved_target)
         message_id = f"msg-{uuid.uuid4().hex[:6]}"
 
         topic = (
@@ -189,8 +237,12 @@ class DistributedPythonNode:
                 "lamportTimestamp": transition.lamport_after,
                 "vectorTimestamp": transition.vector_after,
                 "simulatedDelayMs": simulated_delay_ms,
+                "epoch": self._epoch,
                 "sentAtIso": now_iso(),
             }
+            if chain_action:
+                payload["chainAction"] = chain_action
+
             self.client.publish(topic, json.dumps(payload), qos=1)
 
             event_log = self._build_event_record(
@@ -212,21 +264,31 @@ class DistributedPythonNode:
         if not sender_id or sender_id == self.process_id:
             return
 
+        msg_epoch = payload.get("epoch")
+        with self._op_lock:
+            current_epoch = self._epoch
+        if isinstance(msg_epoch, int) and msg_epoch < current_epoch:
+            return
+
         custom_delay = payload.get("simulatedDelayMs")
-        if isinstance(custom_delay, (int, float)) and custom_delay >= 0:
-            delay_ms = int(custom_delay)
+        if (
+            isinstance(custom_delay, (int, float))
+            and not isinstance(custom_delay, bool)
+            and custom_delay >= 0
+        ):
+            delay_ms = min(int(custom_delay), 10000)
         else:
             delay_ms = random.randint(self.delay_min_ms, self.delay_max_ms)
 
-        timer = threading.Timer(
+        self._register_timer(
             delay_ms / 1000.0,
             self._deliver_received_message,
-            args=(payload, delay_ms),
+            (payload, delay_ms, current_epoch),
         )
-        timer.daemon = True
-        timer.start()
 
-    def _deliver_received_message(self, payload: Dict[str, Any], delay_ms: int) -> None:
+    def _deliver_received_message(
+        self, payload: Dict[str, Any], delay_ms: int, scheduled_epoch: int
+    ) -> None:
         """3. Recebimento de Mensagem: atualiza Lamport e Vetorial na entrega."""
         if self._stop_event.is_set():
             return
@@ -236,8 +298,10 @@ class DistributedPythonNode:
             target_id = str(payload.get("targetId", self.process_id)).upper()
             message_id = str(payload.get("messageId", "msg-desconhecida"))
             content = str(payload.get("content", ""))
-            received_lamport = int(payload["lamportTimestamp"])
-            received_vector = [int(v) for v in payload["vectorTimestamp"]]
+            received_lamport = payload["lamportTimestamp"]
+            received_vector = payload["vectorTimestamp"]
+            if not isinstance(received_vector, list):
+                raise ValueError("vectorTimestamp deve ser uma lista")
         except (KeyError, TypeError, ValueError) as exc:
             print(f"[{self.process_id}] Mensagem MQTT inválida ignorada: {exc}", flush=True)
             return
@@ -249,15 +313,30 @@ class DistributedPythonNode:
         )
 
         with self._op_lock:
-            transition = self.clocks.on_receive_event(received_lamport, received_vector)
+            # Descarta mensagens em trânsito que pertenciam a uma época anterior ao reset
+            if scheduled_epoch != self._epoch:
+                return
+            msg_epoch = payload.get("epoch")
+            if isinstance(msg_epoch, int) and msg_epoch < self._epoch:
+                return
+
+            try:
+                transition = self.clocks.on_receive_event(received_lamport, received_vector)
+            except ValueError as exc:
+                print(
+                    f"[{self.process_id}] Timestamp inválido ignorado ({message_id}): {exc}",
+                    flush=True,
+                )
+                return
+
             event_log = self._build_event_record(
                 transition=transition,
                 event_type="RECEBIMENTO",
                 message_id=message_id,
                 peer_info=peer_label,
                 content=content,
-                received_lamport=received_lamport,
-                received_vector=received_vector,
+                received_lamport=int(received_lamport),
+                received_vector=[int(v) for v in received_vector],
                 delay_ms=delay_ms,
             )
             self._log_and_publish_telemetry(event_log)
@@ -278,6 +357,7 @@ class DistributedPythonNode:
     ) -> Dict[str, Any]:
         return {
             "eventId": f"evt-{self.process_id}-{transition.event_number:04d}",
+            "epoch": self._epoch,
             "processId": self.process_id,
             "processName": self.process_name,
             "eventType": event_type,
@@ -334,6 +414,7 @@ class DistributedPythonNode:
             "vector": vector,
             "autoEnabled": self.auto_enabled,
             "connected": True,
+            "epoch": self._epoch,
             "updatedAtIso": now_iso(),
         }
         self.client.publish(self.topic_telemetry_status, json.dumps(status_payload), qos=1)
@@ -349,6 +430,18 @@ class DistributedPythonNode:
         reason_code: Any,
         properties: Any = None,
     ) -> None:
+        is_failure = bool(getattr(reason_code, "is_failure", False)) or (
+            isinstance(reason_code, int) and reason_code != 0
+        )
+        if is_failure:
+            self._connected = False
+            print(
+                f"[{self.process_id}] Falha na conexão com o broker MQTT "
+                f"{self.active_broker_host}:{self.broker_port} (reason={reason_code})",
+                flush=True,
+            )
+            return
+
         self._connected = True
         print(
             f"[{self.process_id}] Conectado ao broker MQTT {self.active_broker_host}:{self.broker_port} "
@@ -389,6 +482,9 @@ class DistributedPythonNode:
         except (UnicodeDecodeError, json.JSONDecodeError):
             return
 
+        if not isinstance(payload, dict):
+            return
+
         if msg.topic in (self.topic_unicast, self.topic_broadcast):
             self._schedule_receive_with_delay(payload)
         elif msg.topic in (self.topic_control_self, self.topic_control_all):
@@ -403,6 +499,16 @@ class DistributedPythonNode:
                 target_id=cmd.get("targetId"),
                 content=cmd.get("content"),
                 simulated_delay_ms=cmd.get("simulatedDelayMs"),
+                chain_action=cmd.get("chainAction"),
+            )
+        elif action == "INTERNAL_THEN_SEND":
+            # Executa um evento interno antes do envio para evidenciar L(a) != L(b) com a || b
+            self.execute_internal_event(cmd.get("internalContent"))
+            self.execute_send_event(
+                target_id=cmd.get("targetId"),
+                content=cmd.get("content"),
+                simulated_delay_ms=cmd.get("simulatedDelayMs"),
+                chain_action=cmd.get("chainAction"),
             )
         elif action == "SET_AUTO":
             self.auto_enabled = bool(cmd.get("enabled", True))
@@ -412,11 +518,24 @@ class DistributedPythonNode:
             )
             self.publish_status()
         elif action == "RESET_CLOCK":
+            self._cancel_pending_timers()
             with self._op_lock:
+                requested_epoch = cmd.get("epoch")
+                if isinstance(requested_epoch, int) and requested_epoch > self._epoch:
+                    self._epoch = requested_epoch
+                else:
+                    self._epoch += 1
                 self.clocks.reset()
-                print(f"[{self.process_id}] Relógios lógicos reiniciados para 0.", flush=True)
-                self.publish_status()
+                print(
+                    f"[{self.process_id}] Relógios lógicos reiniciados para 0 (época={self._epoch}).",
+                    flush=True,
+                )
+                self._publish_status_unlocked(0, [0] * self.total_processes)
         elif action == "SYNC_STATUS":
+            requested_epoch = cmd.get("epoch")
+            with self._op_lock:
+                if isinstance(requested_epoch, int) and requested_epoch > self._epoch:
+                    self._epoch = requested_epoch
             self.publish_status()
 
     # -------------------------------------------------------------------------
@@ -455,7 +574,10 @@ class DistributedPythonNode:
         )
 
         def on_conn(cl: Any, ud: Any, fl: Any, rc: Any, pr: Any = None) -> None:
-            result["ok"] = (rc == 0 or str(rc) == "Success")
+            is_failure = bool(getattr(rc, "is_failure", False)) or (
+                isinstance(rc, int) and rc != 0
+            )
+            result["ok"] = not is_failure
             done.set()
 
         def on_disc(cl: Any, ud: Any, df: Any, rc: Any, pr: Any = None) -> None:
@@ -479,18 +601,21 @@ class DistributedPythonNode:
         return result["ok"]
 
     def _select_broker_host(self) -> str:
+        # Se não há fallback configurado (ex.: broker local no Docker Compose), conecta direto
+        if not self.fallback_broker_host or self.fallback_broker_host == self.broker_host:
+            return self.broker_host
+
         if self._probe_broker(self.broker_host, self.broker_port):
             return self.broker_host
 
-        if self.fallback_broker_host and self.fallback_broker_host != self.broker_host:
-            print(
-                f"[{self.process_id}] Aviso: Broker primário {self.broker_host}:{self.broker_port} "
-                f"indisponível/sobrecarregado no momento. Alternando para broker MQTT público "
-                f"de contingência: {self.fallback_broker_host}:{self.broker_port}",
-                flush=True,
-            )
-            if self._probe_broker(self.fallback_broker_host, self.broker_port):
-                return self.fallback_broker_host
+        print(
+            f"[{self.process_id}] Aviso: Broker primário {self.broker_host}:{self.broker_port} "
+            f"indisponível/sobrecarregado no momento. Alternando para broker MQTT "
+            f"de contingência: {self.fallback_broker_host}:{self.broker_port}",
+            flush=True,
+        )
+        if self._probe_broker(self.fallback_broker_host, self.broker_port):
+            return self.fallback_broker_host
 
         return self.broker_host
 
@@ -505,7 +630,6 @@ class DistributedPythonNode:
             flush=True,
         )
 
-        # Conecta com verificação automática do broker primário (Mosquitto) e contingência
         while not self._stop_event.is_set():
             try:
                 self.active_broker_host = self._select_broker_host()
@@ -528,6 +652,7 @@ class DistributedPythonNode:
             while not self._stop_event.is_set():
                 self._stop_event.wait(1.0)
         finally:
+            self._cancel_pending_timers()
             self.client.loop_stop()
             self.client.disconnect()
             print(f"[{self.process_id}] Processo encerrado.", flush=True)

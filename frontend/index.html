@@ -1,24 +1,48 @@
 <!DOCTYPE html>
-<html lang="pt-BR">
+<html lang="pt-BR" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Relógios Lógicos (Lamport & Vetorial) — UFBA SisDis</title>
+    <title>Relógios Lógicos (Lamport &amp; Vetorial) — UFBA SisDis</title>
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
+    <div class="bg-backdrop" aria-hidden="true"></div>
+
     <div class="container">
+      <!-- Top Header -->
       <header class="header">
-        <div>
-          <h1>Sistema Distribuído com Relógios Lógicos</h1>
-          <p class="subtitle">
-            UFBA — Fundamentos de Sistemas Distribuídos | MQTT Público (<code id="broker-label">test.mosquitto.org</code>)
-          </p>
+        <div class="brand-block">
+          <div class="brand-icon" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"></circle>
+              <polyline points="12 7 12 12 15.5 14"></polyline>
+            </svg>
+          </div>
+          <div>
+            <div class="title-row">
+              <h1>Relógios Lógicos Distribuídos</h1>
+              <span class="course-tag">UFBA &middot; FSD 2026.2</span>
+            </div>
+            <p class="subtitle">
+              Monitoramento IoT assíncrono via MQTT (<code id="broker-label">conectando...</code>)
+            </p>
+          </div>
         </div>
+
         <div class="header-actions">
-          <span id="connection-badge" class="badge badge-offline">Conectando SSE...</span>
+          <span id="connection-badge" class="badge badge-offline">
+            <span class="badge-dot"></span>
+            <span id="connection-badge-text">Conectando SSE...</span>
+          </span>
+          <button id="btn-theme" class="btn btn-icon" title="Alternar tema claro/escuro" aria-label="Alternar tema">
+            Tema Claro
+          </button>
           <button id="btn-toggle-auto" class="btn btn-secondary">
             Automático: Ativo
+          </button>
+          <button id="btn-export" class="btn btn-outline">
+            Exportar JSON
           </button>
           <button id="btn-reset" class="btn btn-danger">
             Zerar Relógios
@@ -26,16 +50,50 @@
         </div>
       </header>
 
+      <!-- Live Telemetry KPI Strip -->
+      <section class="kpi-strip" aria-label="Resumo da simulação">
+        <div class="kpi-card">
+          <span class="kpi-label">Eventos Registrados</span>
+          <strong id="kpi-total" class="kpi-value mono">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Internos</span>
+          <strong id="kpi-interno" class="kpi-value kpi-amber mono">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Envios MQTT</span>
+          <strong id="kpi-envio" class="kpi-value kpi-blue mono">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Recebimentos</span>
+          <strong id="kpi-recebimento" class="kpi-value kpi-emerald mono">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Nós Online / Época</span>
+          <strong class="kpi-value mono">
+            <span id="kpi-nodes">0/3</span>
+            <span class="kpi-sep">&middot;</span>
+            <span id="kpi-epoch" class="kpi-epoch-pill">Ep #0</span>
+          </strong>
+        </div>
+      </section>
+
       <!-- Estado em tempo real dos 3 microsserviços independentes -->
       <section class="section">
-        <h2 class="section-title">Estado Atual dos Microsserviços (P1, P2, P3)</h2>
+        <div class="section-heading">
+          <h2 class="section-title">Microsserviços Isolados (Sem Memória Compartilhada)</h2>
+          <span class="section-meta">Cada nó mantém L<sub>i</sub> e V<sub>i</sub>[1..3] em memória própria</span>
+        </div>
         <div id="process-cards" class="cards-grid"></div>
       </section>
 
       <!-- Controles manuais e cenários prontos para demonstração -->
       <section class="controls-grid">
         <div class="panel">
-          <h2 class="section-title">Disparar Envio de Mensagem MQTT</h2>
+          <div class="panel-header-inline">
+            <h2 class="section-title">Disparar Mensagem MQTT</h2>
+            <span class="chip-hint">Unicast ou Multicast</span>
+          </div>
           <form id="send-form" class="send-form">
             <div class="form-row">
               <label>
@@ -55,6 +113,17 @@
                   <option value="ALL">TODOS (Multicast)</option>
                 </select>
               </label>
+              <label class="delay-field">
+                Atraso (ms)
+                <input
+                  id="input-delay"
+                  type="number"
+                  min="0"
+                  max="10000"
+                  step="50"
+                  placeholder="Aleatório"
+                />
+              </label>
             </div>
             <div class="form-row">
               <label class="grow">
@@ -73,19 +142,44 @@
         </div>
 
         <div class="panel">
-          <h2 class="section-title">Cenários Guiados (Causalidade vs. Concorrência)</h2>
+          <div class="panel-header-inline">
+            <h2 class="section-title">Cenários Guiados de Demonstração</h2>
+            <span class="chip-hint">Seleção automática no verificador</span>
+          </div>
           <p class="panel-help">
-            Dispare cenários controlados para comprovar as propriedades dos Relógios Vetoriais:
+            Execute fluxos determinísticos para provar transitividade causal e a limitação dos relógios escalares frente aos vetoriais:
           </p>
           <div class="scenario-buttons">
             <button id="btn-scenario-causal" class="btn btn-causal">
-              Gerar Relação Causal (a &rarr; b)
+              <span class="btn-title">Relação Causal (a &rarr; b)</span>
+              <span class="btn-sub">Cadeia P1 &rarr; P3 &rarr; P2</span>
             </button>
             <button id="btn-scenario-concurrent" class="btn btn-concurrent">
-              Gerar Eventos Concorrentes (a &#8741; b)
+              <span class="btn-title">Eventos Concorrentes (a &#8741; b)</span>
+              <span class="btn-sub">P1 e P2 independentes com L(a) &ne; L(b)</span>
             </button>
           </div>
           <p id="scenario-feedback" class="scenario-feedback"></p>
+        </div>
+      </section>
+
+      <!-- Diagrama Espaço-Tempo Interativo (Lamport / Vetorial) -->
+      <section class="panel">
+        <div class="diagram-header">
+          <div>
+            <h2 class="section-title">Diagrama Espaço-Tempo em Tempo Real</h2>
+            <p class="panel-help">
+              Últimos 24 eventos. Setas conectam <strong>ENVIO</strong> ao <strong>RECEBIMENTO</strong> correspondente. Clique em dois nós para comparar <strong>[A]</strong> e <strong>[B]</strong>.
+            </p>
+          </div>
+          <div class="diagram-legend">
+            <span class="legend-item"><span class="legend-dot dot-interno"></span>Interno (I)</span>
+            <span class="legend-item"><span class="legend-dot dot-envio"></span>Envio (E)</span>
+            <span class="legend-item"><span class="legend-dot dot-recebimento"></span>Recebimento (R)</span>
+          </div>
+        </div>
+        <div id="spacetime-diagram" class="diagram-wrapper">
+          <div class="diagram-empty">Aguardando eventos para traçar o Diagrama Espaço-Tempo...</div>
         </div>
       </section>
 
@@ -95,30 +189,49 @@
           <div>
             <h2 class="section-title">Verificador Formal de Causalidade (a &rarr; b vs. a &#8741; b)</h2>
             <p class="panel-help">
-              Clique nos botões <strong>[A]</strong> e <strong>[B]</strong> na tabela abaixo para comparar os vetores de quaisquer dois eventos.
+              Compare quaisquer dois eventos clicando no Diagrama Espaço-Tempo ou nos botões <strong>[A]</strong> e <strong>[B]</strong> da tabela.
             </p>
           </div>
           <button id="btn-clear-selection" class="btn btn-small">Limpar Seleção</button>
         </div>
         <div id="causality-result" class="causality-box">
-          Selecione dois eventos (A e B) na tabela para comparar seus Relógios de Lamport e Vetoriais.
+          Selecione dois eventos (<strong>[A]</strong> e <strong>[B]</strong>) para comparar seus Relógios de Lamport e Vetoriais.
         </div>
       </section>
 
       <!-- Tabela Consolidada de Eventos -->
       <section class="panel">
         <div class="table-header">
-          <h2 class="section-title">
-            Linha do Tempo Consolidada de Eventos (<span id="event-count">0</span>)
-          </h2>
+          <div>
+            <h2 class="section-title">
+              Linha do Tempo Consolidada (<span id="event-count">0</span>)
+            </h2>
+          </div>
           <div class="filter-group">
+            <label class="search-label">
+              Buscar:
+              <input
+                id="filter-search"
+                type="search"
+                placeholder="ID, mensagem ou peer..."
+              />
+            </label>
             <label>
-              Filtrar Processo:
+              Processo:
               <select id="filter-process">
-                <option value="ALL">Todos (P1, P2, P3)</option>
-                <option value="P1">Apenas P1</option>
-                <option value="P2">Apenas P2</option>
-                <option value="P3">Apenas P3</option>
+                <option value="ALL">Todos (P1–P3)</option>
+                <option value="P1">P1</option>
+                <option value="P2">P2</option>
+                <option value="P3">P3</option>
+              </select>
+            </label>
+            <label>
+              Tipo:
+              <select id="filter-type">
+                <option value="ALL">Todos</option>
+                <option value="INTERNO">INTERNO</option>
+                <option value="ENVIO">ENVIO</option>
+                <option value="RECEBIMENTO">RECEBIMENTO</option>
               </select>
             </label>
           </div>
@@ -131,8 +244,8 @@
                 <th>Comparar</th>
                 <th>Evento / Hora</th>
                 <th>Processo</th>
-                <th>Tipo de Evento</th>
-                <th>Conteúdo / ID da Mensagem</th>
+                <th>Tipo</th>
+                <th>Conteúdo / Mensagem</th>
                 <th>Lamport (L<sub>i</sub>)</th>
                 <th>Relógio Vetorial (Antes &rarr; Depois)</th>
               </tr>
@@ -148,6 +261,8 @@
         </div>
       </section>
     </div>
+
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
     <script type="module" src="/src/main.ts"></script>
   </body>

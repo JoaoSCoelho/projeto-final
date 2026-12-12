@@ -25,8 +25,8 @@ const PROCESS_INDEX = Number(process.env.PROCESS_INDEX ?? DEFAULT_INDEX);
 const PROCESS_NAME =
   process.env.PROCESS_NAME || "Controlador Central (Express/TS)";
 
-const MQTT_BROKER_HOST = process.env.MQTT_BROKER_HOST || "test.mosquitto.org";
-const MQTT_FALLBACK_HOST = process.env.MQTT_FALLBACK_HOST || "broker.emqx.io";
+const MQTT_BROKER_HOST = (process.env.MQTT_BROKER_HOST || "test.mosquitto.org").trim();
+const MQTT_FALLBACK_HOST = (process.env.MQTT_FALLBACK_HOST || "").trim();
 const MQTT_BROKER_PORT = Number(process.env.MQTT_BROKER_PORT || 1883);
 let activeBrokerUrl = `mqtt://${MQTT_BROKER_HOST}:${MQTT_BROKER_PORT}`;
 let activeBrokerLabel = activeBrokerUrl;
@@ -62,58 +62,67 @@ const clocks = new LogicalClocks(PROCESS_INDEX, TOTAL_PROCESSES);
 
 const MAX_EVENT_HISTORY = 300;
 const eventHistory: ClockEventLog[] = [];
-const seenEventIds = new Set<string>();
+const seenEventKeys = new Set<string>();
+const pendingTimers = new Set<NodeJS.Timeout>();
+let clockEpoch = 0;
+let autoLoopTimer: NodeJS.Timeout | null = null;
+let isShuttingDown = false;
 
-const processStatuses = new Map<string, ProcessStatus>([
-  [
-    "P1",
-    {
-      processId: "P1",
-      processName: "Sensor Ambiental (Python)",
-      language: "Python",
-      lamport: 0,
-      vector: new Array<number>(TOTAL_PROCESSES).fill(0),
-      autoEnabled,
-      connected: false,
-      updatedAtIso: new Date().toISOString(),
-    },
-  ],
-  [
-    "P2",
-    {
-      processId: "P2",
-      processName: "Atuador de Controle (Python)",
-      language: "Python",
-      lamport: 0,
-      vector: new Array<number>(TOTAL_PROCESSES).fill(0),
-      autoEnabled,
-      connected: false,
-      updatedAtIso: new Date().toISOString(),
-    },
-  ],
-  [
-    PROCESS_ID,
-    {
-      processId: PROCESS_ID,
-      processName: PROCESS_NAME,
-      language: "TypeScript (Express)",
-      lamport: 0,
-      vector: new Array<number>(TOTAL_PROCESSES).fill(0),
-      autoEnabled,
-      connected: false,
-      updatedAtIso: new Date().toISOString(),
-    },
-  ],
-]);
+const DEFAULT_META: Record<string, { name: string; language: string }> = {
+  P1: { name: "Sensor Ambiental (Python)", language: "Python" },
+  P2: { name: "Atuador de Controle (Python)", language: "Python" },
+  P3: { name: PROCESS_NAME, language: "TypeScript (Express)" },
+};
+
+const processStatuses = new Map<string, ProcessStatus>();
+for (const pid of ALL_PROCESS_IDS) {
+  const meta = DEFAULT_META[pid] || {
+    name: `Nó ${pid}`,
+    language: pid === PROCESS_ID ? "TypeScript (Express)" : "Python",
+  };
+  processStatuses.set(pid, {
+    processId: pid,
+    processName: pid === PROCESS_ID ? PROCESS_NAME : meta.name,
+    language: pid === PROCESS_ID ? "TypeScript (Express)" : meta.language,
+    lamport: 0,
+    vector: new Array<number>(TOTAL_PROCESSES).fill(0),
+    autoEnabled,
+    connected: false,
+    epoch: clockEpoch,
+    updatedAtIso: new Date().toISOString(),
+  });
+}
 
 // Clientes SSE conectados no Front-end
 const sseClients = new Set<Response>();
 
 function broadcastSse(type: string, data: unknown): void {
   const frame = `data: ${JSON.stringify({ type, data })}\n\n`;
-  for (const res of sseClients) {
-    res.write(frame);
+  for (const res of Array.from(sseClients)) {
+    try {
+      res.write(frame);
+    } catch {
+      sseClients.delete(res);
+    }
   }
+}
+
+function scheduleManagedTimer(fn: () => void, delayMs: number): NodeJS.Timeout {
+  const timer = setTimeout(() => {
+    pendingTimers.delete(timer);
+    if (!isShuttingDown) {
+      fn();
+    }
+  }, delayMs);
+  pendingTimers.add(timer);
+  return timer;
+}
+
+function cancelAllPendingTimers(): void {
+  for (const timer of pendingTimers) {
+    clearTimeout(timer);
+  }
+  pendingTimers.clear();
 }
 
 function randomInt(min: number, max: number): number {
@@ -125,7 +134,7 @@ function randomChoice<T>(items: T[]): T {
 }
 
 // ---------------------------------------------------------------------------
-// Conexão com o Broker MQTT Público (Eclipse Mosquitto + Contingência)
+// Conexão com o Broker MQTT (Local no Docker ou Público com Contingência)
 // ---------------------------------------------------------------------------
 const clientId = `sisdis-${PROCESS_ID.toLowerCase()}-${crypto.randomBytes(4).toString("hex")}`;
 let mqttClient: MqttClient | null = null;
@@ -158,23 +167,27 @@ function probeBroker(url: string, timeoutMs = 4000): Promise<boolean> {
 
 async function resolveBrokerUrl(): Promise<string> {
   const primaryUrl = `mqtt://${MQTT_BROKER_HOST}:${MQTT_BROKER_PORT}`;
+  if (!MQTT_FALLBACK_HOST || MQTT_FALLBACK_HOST === MQTT_BROKER_HOST) {
+    activeBrokerUrl = primaryUrl;
+    activeBrokerLabel = primaryUrl;
+    return primaryUrl;
+  }
+
   if (await probeBroker(primaryUrl)) {
     activeBrokerUrl = primaryUrl;
     activeBrokerLabel = primaryUrl;
     return primaryUrl;
   }
 
-  if (MQTT_FALLBACK_HOST && MQTT_FALLBACK_HOST !== MQTT_BROKER_HOST) {
-    const fallbackUrl = `mqtt://${MQTT_FALLBACK_HOST}:${MQTT_BROKER_PORT}`;
-    console.warn(
-      `[${PROCESS_ID}] Aviso: Broker primário ${primaryUrl} indisponível/sobrecarregado no momento. ` +
-        `Alternando para broker MQTT público de contingência: ${fallbackUrl}`
-    );
-    if (await probeBroker(fallbackUrl)) {
-      activeBrokerUrl = fallbackUrl;
-      activeBrokerLabel = `${fallbackUrl} (contingência de ${MQTT_BROKER_HOST})`;
-      return fallbackUrl;
-    }
+  const fallbackUrl = `mqtt://${MQTT_FALLBACK_HOST}:${MQTT_BROKER_PORT}`;
+  console.warn(
+    `[${PROCESS_ID}] Aviso: Broker primário ${primaryUrl} indisponível/sobrecarregado no momento. ` +
+      `Alternando para broker MQTT de contingência: ${fallbackUrl}`
+  );
+  if (await probeBroker(fallbackUrl)) {
+    activeBrokerUrl = fallbackUrl;
+    activeBrokerLabel = `${fallbackUrl} (contingência de ${MQTT_BROKER_HOST})`;
+    return fallbackUrl;
   }
 
   activeBrokerUrl = primaryUrl;
@@ -182,10 +195,12 @@ async function resolveBrokerUrl(): Promise<string> {
   return primaryUrl;
 }
 
-function publishMqtt(topic: string, payload: unknown): void {
-  if (mqttClient) {
-    mqttClient.publish(topic, JSON.stringify(payload), { qos: 1 });
+function publishMqtt(topic: string, payload: unknown): boolean {
+  if (!mqttClient || !mqttConnected) {
+    return false;
   }
+  mqttClient.publish(topic, JSON.stringify(payload), { qos: 1 });
+  return true;
 }
 
 function updateOwnStatus(): void {
@@ -198,6 +213,7 @@ function updateOwnStatus(): void {
     vector: snap.vector,
     autoEnabled,
     connected: mqttConnected,
+    epoch: clockEpoch,
     updatedAtIso: new Date().toISOString(),
   };
   processStatuses.set(PROCESS_ID, ownStatus);
@@ -209,18 +225,29 @@ function updateOwnStatus(): void {
 }
 
 function recordTelemetryEvent(eventLog: ClockEventLog): void {
-  if (seenEventIds.has(eventLog.eventId)) {
+  const eventEpoch = typeof eventLog.epoch === "number" ? eventLog.epoch : clockEpoch;
+  if (eventEpoch < clockEpoch) {
     return;
   }
-  seenEventIds.add(eventLog.eventId);
-  eventHistory.push(eventLog);
+
+  const dedupeKey = `${eventEpoch}:${eventLog.eventId}`;
+  if (seenEventKeys.has(dedupeKey)) {
+    return;
+  }
+  seenEventKeys.add(dedupeKey);
+
+  const normalizedLog: ClockEventLog = {
+    ...eventLog,
+    epoch: eventEpoch,
+  };
+  eventHistory.push(normalizedLog);
   if (eventHistory.length > MAX_EVENT_HISTORY) {
     const removed = eventHistory.shift();
     if (removed) {
-      seenEventIds.delete(removed.eventId);
+      seenEventKeys.delete(`${removed.epoch}:${removed.eventId}`);
     }
   }
-  broadcastSse("event", eventLog);
+  broadcastSse("event", normalizedLog);
 }
 
 function formatAndEmitOwnEvent(
@@ -235,6 +262,7 @@ function formatAndEmitOwnEvent(
 ): ClockEventLog {
   const eventLog: ClockEventLog = {
     eventId: `evt-${PROCESS_ID}-${String(transition.eventNumber).padStart(4, "0")}`,
+    epoch: clockEpoch,
     processId: PROCESS_ID,
     processName: PROCESS_NAME,
     eventType,
@@ -303,10 +331,19 @@ function executeSendEvent(
   targetId?: string,
   customContent?: string,
   simulatedDelayMs?: number | null
-): ClockEventLog {
+): ClockEventLog | null {
+  if (!mqttConnected) {
+    console.warn(`[${PROCESS_ID}] Envio ignorado: cliente MQTT desconectado.`);
+    return null;
+  }
+
   const resolvedTarget = (
     targetId || randomChoice([...OTHER_PROCESS_IDS, "ALL"])
   ).toUpperCase();
+  if (resolvedTarget === PROCESS_ID) {
+    return null;
+  }
+
   const content =
     customContent?.trim() || sampleOutgoingContent(resolvedTarget);
   const messageId = `msg-${crypto.randomBytes(3).toString("hex")}`;
@@ -330,6 +367,7 @@ function executeSendEvent(
     lamportTimestamp: transition.lamportAfter,
     vectorTimestamp: transition.vectorAfter,
     simulatedDelayMs: simulatedDelayMs ?? null,
+    epoch: clockEpoch,
     sentAtIso: new Date().toISOString(),
   };
 
@@ -350,21 +388,37 @@ function scheduleReceiveWithDelay(payload: ProtocolMessage): void {
     return;
   }
 
+  if (typeof payload.epoch === "number" && payload.epoch < clockEpoch) {
+    return;
+  }
+
+  const scheduledEpoch = clockEpoch;
   const delayMs =
-    typeof payload.simulatedDelayMs === "number" && payload.simulatedDelayMs >= 0
-      ? Math.floor(payload.simulatedDelayMs)
+    typeof payload.simulatedDelayMs === "number" &&
+    Number.isFinite(payload.simulatedDelayMs) &&
+    payload.simulatedDelayMs >= 0
+      ? Math.min(Math.floor(payload.simulatedDelayMs), 10000)
       : randomInt(DELAY_MIN_MS, DELAY_MAX_MS);
 
   // Simula atraso variável de rede antes da entrega ao processo local P3
-  setTimeout(() => {
-    deliverReceivedMessage(payload, delayMs);
+  scheduleManagedTimer(() => {
+    deliverReceivedMessage(payload, delayMs, scheduledEpoch);
   }, delayMs);
 }
 
 function deliverReceivedMessage(
   payload: ProtocolMessage,
-  delayMs: number
+  delayMs: number,
+  scheduledEpoch: number
 ): void {
+  // Descarta entregas pendentes de épocas anteriores a um reset
+  if (scheduledEpoch !== clockEpoch) {
+    return;
+  }
+  if (typeof payload.epoch === "number" && payload.epoch < clockEpoch) {
+    return;
+  }
+
   if (
     typeof payload.lamportTimestamp !== "number" ||
     !Array.isArray(payload.vectorTimestamp)
@@ -379,10 +433,19 @@ function deliverReceivedMessage(
       ? `De ${senderId} -> TODOS (${PROCESS_ID})`
       : `De ${senderId} -> ${PROCESS_ID}`;
 
-  const transition = clocks.onReceiveEvent(
-    payload.lamportTimestamp,
-    payload.vectorTimestamp.map(Number)
-  );
+  let transition: ClockTransition;
+  try {
+    transition = clocks.onReceiveEvent(
+      payload.lamportTimestamp,
+      payload.vectorTimestamp.map(Number)
+    );
+  } catch (err) {
+    console.warn(
+      `[${PROCESS_ID}] Mensagem MQTT com timestamp inválido ignorada (${payload.messageId}):`,
+      err instanceof Error ? err.message : String(err)
+    );
+    return;
+  }
 
   formatAndEmitOwnEvent(
     transition,
@@ -395,15 +458,23 @@ function deliverReceivedMessage(
     delayMs
   );
 
-  // Caso faça parte do cenário guiado de causalidade (P1 -> P3 -> P2), encadeia envio a P2
-  if (String(payload.content || "").startsWith("[Causal 1/2]")) {
-    setTimeout(() => {
-      executeSendEvent(
-        "P2",
-        "[Causal 2/2] Ordem da Central: Acionar ventilação máxima",
-        300
-      );
-    }, 250);
+  // Caso possua encadeamento causal explícito (ex.: cenário guiado P1 -> P3 -> P2)
+  const chain = payload.chainAction;
+  if (chain && typeof chain.targetId === "string" && typeof chain.content === "string") {
+    const chainDelay =
+      typeof chain.afterReceiveDelayMs === "number" && chain.afterReceiveDelayMs >= 0
+        ? Math.min(chain.afterReceiveDelayMs, 5000)
+        : 250;
+    const expectedEpoch = clockEpoch;
+    scheduleManagedTimer(() => {
+      if (expectedEpoch === clockEpoch) {
+        executeSendEvent(
+          chain.targetId,
+          chain.content,
+          chain.simulatedDelayMs ?? 350
+        );
+      }
+    }, chainDelay);
   }
 }
 
@@ -422,9 +493,7 @@ async function initMqtt(): Promise<void> {
 
   client.on("connect", () => {
     mqttConnected = true;
-    console.log(
-      `[${PROCESS_ID}] Conectado ao broker MQTT público ${activeBrokerUrl}`
-    );
+    console.log(`[${PROCESS_ID}] Conectado ao broker MQTT ${activeBrokerUrl}`);
 
     client.subscribe(
       [
@@ -443,8 +512,12 @@ async function initMqtt(): Promise<void> {
         }
         updateOwnStatus();
         broadcastSse("broker", { brokerUrl: activeBrokerLabel });
-        // Solicita que P1 e P2 publiquem seus status atuais
-        publishMqtt(TOPIC_CONTROL_ALL, { action: "SYNC_STATUS" });
+        // Solicita que P1 e P2 publiquem seus status atuais e sincronizem a época
+        publishMqtt(TOPIC_CONTROL_ALL, {
+          action: "SYNC_STATUS",
+          epoch: clockEpoch,
+          originProcessId: PROCESS_ID,
+        });
       }
     );
   });
@@ -463,28 +536,35 @@ async function initMqtt(): Promise<void> {
   });
 
   client.on("message", (topic: string, rawBuffer: Buffer) => {
-    let parsed: any;
+    let parsed: Record<string, unknown>;
     try {
-      parsed = JSON.parse(rawBuffer.toString("utf-8"));
+      const candidate = JSON.parse(rawBuffer.toString("utf-8"));
+      if (!candidate || typeof candidate !== "object") {
+        return;
+      }
+      parsed = candidate as Record<string, unknown>;
     } catch {
       return;
     }
 
     if (topic === TOPIC_UNICAST || topic === TOPIC_BROADCAST) {
-      scheduleReceiveWithDelay(parsed as ProtocolMessage);
+      scheduleReceiveWithDelay(parsed as unknown as ProtocolMessage);
       return;
     }
 
     if (topic === TOPIC_TELEMETRY_EVENT) {
-      if (parsed && typeof parsed.eventId === "string") {
-        recordTelemetryEvent(parsed as ClockEventLog);
+      if (typeof parsed.eventId === "string") {
+        recordTelemetryEvent(parsed as unknown as ClockEventLog);
       }
       return;
     }
 
     if (topic === TOPIC_TELEMETRY_STATUS) {
-      if (parsed && typeof parsed.processId === "string") {
-        const status = parsed as ProcessStatus;
+      if (typeof parsed.processId === "string") {
+        const status = parsed as unknown as ProcessStatus;
+        if (typeof status.epoch === "number" && status.epoch < clockEpoch) {
+          return;
+        }
         processStatuses.set(status.processId, status);
         broadcastSse("status", status);
       }
@@ -499,16 +579,30 @@ async function initMqtt(): Promise<void> {
 
 void initMqtt();
 
-function handleControlCommand(cmd: Record<string, any>): void {
-  const action = String(cmd?.action || "").toUpperCase();
+function handleControlCommand(cmd: Record<string, unknown>): void {
+  // Evita reprocessar comandos em broadcast originados pelo próprio P3
+  if (cmd.originProcessId === PROCESS_ID) {
+    return;
+  }
+
+  const action = String(cmd.action || "").toUpperCase();
   if (action === "INTERNAL_EVENT") {
-    executeInternalEvent(cmd.content);
+    executeInternalEvent(
+      typeof cmd.content === "string" ? cmd.content : undefined
+    );
   } else if (action === "SEND_MESSAGE") {
-    executeSendEvent(cmd.targetId, cmd.content, cmd.simulatedDelayMs);
+    executeSendEvent(
+      typeof cmd.targetId === "string" ? cmd.targetId : undefined,
+      typeof cmd.content === "string" ? cmd.content : undefined,
+      typeof cmd.simulatedDelayMs === "number" ? cmd.simulatedDelayMs : undefined
+    );
   } else if (action === "SET_AUTO") {
     autoEnabled = Boolean(cmd.enabled);
     updateOwnStatus();
   } else if (action === "RESET_CLOCK") {
+    cancelAllPendingTimers();
+    const reqEpoch = typeof cmd.epoch === "number" ? cmd.epoch : clockEpoch + 1;
+    clockEpoch = Math.max(clockEpoch + 1, reqEpoch);
     clocks.reset();
     updateOwnStatus();
   } else if (action === "SYNC_STATUS") {
@@ -518,9 +612,12 @@ function handleControlCommand(cmd: Record<string, any>): void {
 
 // Loop automático periódico de P3
 function scheduleNextAutoTick(): void {
+  if (isShuttingDown) {
+    return;
+  }
   const waitMs = randomInt(AUTO_MIN_MS, AUTO_MAX_MS);
-  setTimeout(() => {
-    if (autoEnabled && mqttConnected) {
+  autoLoopTimer = setTimeout(() => {
+    if (autoEnabled && mqttConnected && !isShuttingDown) {
       if (Math.random() < 0.45) {
         executeInternalEvent();
       } else {
@@ -531,7 +628,7 @@ function scheduleNextAutoTick(): void {
   }, waitMs);
 }
 
-setTimeout(() => {
+autoLoopTimer = setTimeout(() => {
   scheduleNextAutoTick();
 }, 3500);
 
@@ -548,6 +645,7 @@ app.get("/api/health", (_req: Request, res: Response) => {
     processId: PROCESS_ID,
     mqttConnected,
     broker: activeBrokerLabel,
+    epoch: clockEpoch,
   });
 });
 
@@ -559,6 +657,7 @@ app.get("/api/state", (_req: Request, res: Response) => {
     brokerUrl: activeBrokerLabel,
     topicPrefix: MQTT_TOPIC_PREFIX,
     autoEnabled,
+    epoch: clockEpoch,
     processes,
     events: eventHistory,
   });
@@ -580,6 +679,7 @@ app.get("/api/stream", (req: Request, res: Response) => {
         brokerUrl: activeBrokerLabel,
         topicPrefix: MQTT_TOPIC_PREFIX,
         autoEnabled,
+        epoch: clockEpoch,
         processes: ALL_PROCESS_IDS.map((id) => processStatuses.get(id)).filter(
           Boolean
         ),
@@ -589,7 +689,12 @@ app.get("/api/stream", (req: Request, res: Response) => {
   );
 
   const heartbeat = setInterval(() => {
-    res.write(": ping\n\n");
+    try {
+      res.write(": ping\n\n");
+    } catch {
+      clearInterval(heartbeat);
+      sseClients.delete(res);
+    }
   }, 15000);
 
   req.on("close", () => {
@@ -615,9 +720,17 @@ app.post("/api/actions/internal", (req: Request, res: Response) => {
     return;
   }
 
+  if (!mqttConnected) {
+    res
+      .status(503)
+      .json({ error: "Broker MQTT ainda não conectado. Aguarde alguns segundos." });
+    return;
+  }
+
   publishMqtt(`${MQTT_TOPIC_PREFIX}/control/${targetProcess}`, {
     action: "INTERNAL_EVENT",
     content,
+    originProcessId: PROCESS_ID,
   });
   res.json({ ok: true, dispatchedTo: targetProcess });
 });
@@ -628,10 +741,22 @@ app.post("/api/actions/send", (req: Request, res: Response) => {
   const targetId = String(req.body?.targetId || "ALL").toUpperCase();
   const content =
     typeof req.body?.content === "string" ? req.body.content : undefined;
-  const simulatedDelayMs =
-    typeof req.body?.simulatedDelayMs === "number"
-      ? req.body.simulatedDelayMs
-      : undefined;
+
+  let simulatedDelayMs: number | undefined;
+  if (
+    req.body?.simulatedDelayMs !== undefined &&
+    req.body?.simulatedDelayMs !== null &&
+    req.body?.simulatedDelayMs !== ""
+  ) {
+    const parsedDelay = Number(req.body.simulatedDelayMs);
+    if (!Number.isFinite(parsedDelay) || parsedDelay < 0 || parsedDelay > 10000) {
+      res
+        .status(400)
+        .json({ error: "Atraso simulado deve estar entre 0 e 10000 ms." });
+      return;
+    }
+    simulatedDelayMs = Math.floor(parsedDelay);
+  }
 
   if (!ALL_PROCESS_IDS.includes(fromId)) {
     res.status(400).json({ error: `Processo de origem inválido: ${fromId}` });
@@ -647,6 +772,12 @@ app.post("/api/actions/send", (req: Request, res: Response) => {
       .json({ error: "Origem e destino devem ser processos distintos." });
     return;
   }
+  if (!mqttConnected) {
+    res
+      .status(503)
+      .json({ error: "Broker MQTT ainda não conectado. Aguarde alguns segundos." });
+    return;
+  }
 
   if (fromId === PROCESS_ID) {
     const event = executeSendEvent(targetId, content, simulatedDelayMs);
@@ -659,6 +790,7 @@ app.post("/api/actions/send", (req: Request, res: Response) => {
     targetId,
     content,
     simulatedDelayMs,
+    originProcessId: PROCESS_ID,
   });
   res.json({ ok: true, dispatchedFrom: fromId, targetId });
 });
@@ -667,60 +799,113 @@ app.post("/api/actions/send", (req: Request, res: Response) => {
 app.post("/api/actions/auto", (req: Request, res: Response) => {
   const enabled = Boolean(req.body?.enabled);
   autoEnabled = enabled;
-  publishMqtt(TOPIC_CONTROL_ALL, { action: "SET_AUTO", enabled });
+  publishMqtt(TOPIC_CONTROL_ALL, {
+    action: "SET_AUTO",
+    enabled,
+    originProcessId: PROCESS_ID,
+  });
   updateOwnStatus();
   res.json({ ok: true, autoEnabled });
 });
 
-// Reinicia relógios de todos os processos e limpa histórico visual
+// Reinicia relógios de todos os processos, cancela timers pendentes e limpa histórico
 app.post("/api/actions/reset", (_req: Request, res: Response) => {
+  cancelAllPendingTimers();
+  clockEpoch += 1;
   eventHistory.length = 0;
-  seenEventIds.clear();
+  seenEventKeys.clear();
   clocks.reset();
-  publishMqtt(TOPIC_CONTROL_ALL, { action: "RESET_CLOCK" });
-  updateOwnStatus();
-  broadcastSse("reset", {});
-  res.json({ ok: true });
+
+  // Zera imediatamente o estado em cache de todos os nós para feedback instantâneo na UI
+  for (const pid of ALL_PROCESS_IDS) {
+    const current = processStatuses.get(pid);
+    if (current) {
+      const zeroed: ProcessStatus = {
+        ...current,
+        lamport: 0,
+        vector: new Array<number>(TOTAL_PROCESSES).fill(0),
+        epoch: clockEpoch,
+        updatedAtIso: new Date().toISOString(),
+      };
+      processStatuses.set(pid, zeroed);
+      broadcastSse("status", zeroed);
+    }
+  }
+
+  publishMqtt(TOPIC_CONTROL_ALL, {
+    action: "RESET_CLOCK",
+    epoch: clockEpoch,
+    originProcessId: PROCESS_ID,
+  });
+  broadcastSse("reset", { epoch: clockEpoch });
+  res.json({ ok: true, epoch: clockEpoch });
 });
 
-// Cenário Guiado 1: Demonstração de Relação Causal (a -> b -> c -> d)
+// Cenário Guiado 1: Demonstração de Relação Causal (P1 -> P3 -> P2)
 app.post("/api/scenarios/causal", (_req: Request, res: Response) => {
+  if (!mqttConnected) {
+    res
+      .status(503)
+      .json({ error: "Broker MQTT ainda não conectado. Aguarde alguns segundos." });
+    return;
+  }
+
   publishMqtt(`${MQTT_TOPIC_PREFIX}/control/P1`, {
     action: "SEND_MESSAGE",
     targetId: PROCESS_ID,
     content: "[Causal 1/2] Alerta do Sensor: Temperatura atingiu 31.4°C",
-    simulatedDelayMs: 300,
+    simulatedDelayMs: 350,
+    originProcessId: PROCESS_ID,
+    chainAction: {
+      targetId: "P2",
+      content: "[Causal 2/2] Ordem da Central: Acionar ventilação máxima",
+      simulatedDelayMs: 350,
+      afterReceiveDelayMs: 250,
+    },
   });
   res.json({
     ok: true,
+    scenario: "causal",
     description:
-      "Cadeia causal iniciada: P1 envia alerta a P3 -> P3 recebe e envia comando a P2 -> P2 recebe.",
+      "Cadeia causal iniciada: P1 envia alerta a P3 -> P3 recebe e envia comando a P2 -> P2 recebe (a -> b).",
   });
 });
 
-// Cenário Guiado 2: Demonstração de Eventos Concorrentes (a || b)
+// Cenário Guiado 2: Demonstração de Eventos Concorrentes (a || b) com L(a) != L(b)
 app.post("/api/scenarios/concurrent", (_req: Request, res: Response) => {
-  // Dispara simultaneamente envios independentes em P1 e P2 com atraso de rede alto (2400ms)
+  if (!mqttConnected) {
+    res
+      .status(503)
+      .json({ error: "Broker MQTT ainda não conectado. Aguarde alguns segundos." });
+    return;
+  }
+
+  // P1 executa um evento interno antes de enviar para que L(A) != L(B) mesmo logo após um reset,
+  // evidenciando a limitação de Lamport enquanto os Relógios Vetoriais comprovam A || B.
   publishMqtt(`${MQTT_TOPIC_PREFIX}/control/P1`, {
-    action: "SEND_MESSAGE",
+    action: "INTERNAL_THEN_SEND",
+    internalContent: "[Concorrente Prep] Calibração prévia local no Sensor P1",
     targetId: PROCESS_ID,
     content: "[Concorrente A] Amostra independente do Sensor P1",
-    simulatedDelayMs: 2400,
+    simulatedDelayMs: 2200,
+    originProcessId: PROCESS_ID,
   });
   publishMqtt(`${MQTT_TOPIC_PREFIX}/control/P2`, {
     action: "SEND_MESSAGE",
     targetId: PROCESS_ID,
     content: "[Concorrente B] Diagnóstico independente do Atuador P2",
-    simulatedDelayMs: 2400,
+    simulatedDelayMs: 2200,
+    originProcessId: PROCESS_ID,
   });
   res.json({
     ok: true,
+    scenario: "concurrent",
     description:
-      "Eventos concorrentes disparados simultaneamente em P1 e P2 com delay de rede de 2400ms.",
+      "Eventos concorrentes disparados em P1 (interno + envio) e P2 (envio) com atraso de 2200ms.",
   });
 });
 
-app.listen(PORT, "0.0.0.0", () => {
+const server = app.listen(PORT, "0.0.0.0", () => {
   console.log(
     `=== Iniciando Microsserviço Express/TS [${PROCESS_ID}] - ${PROCESS_NAME} ===`
   );
@@ -728,3 +913,31 @@ app.listen(PORT, "0.0.0.0", () => {
     `[${PROCESS_ID}] API HTTP/SSE escutando em http://0.0.0.0:${PORT} | Broker primário: mqtt://${MQTT_BROKER_HOST}:${MQTT_BROKER_PORT}`
   );
 });
+
+function gracefulShutdown(signalName: string): void {
+  if (isShuttingDown) {
+    return;
+  }
+  isShuttingDown = true;
+  console.log(`[${PROCESS_ID}] Recebido ${signalName}. Encerrando com segurança...`);
+  if (autoLoopTimer) {
+    clearTimeout(autoLoopTimer);
+  }
+  cancelAllPendingTimers();
+  for (const res of sseClients) {
+    try {
+      res.end();
+    } catch {
+      // ignora erro ao encerrar stream
+    }
+  }
+  sseClients.clear();
+  mqttClient?.end(true);
+  server.close(() => {
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 2000).unref();
+}
+
+process.on("SIGINT", () => gracefulShutdown("SIGINT"));
+process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));

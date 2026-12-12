@@ -8,6 +8,13 @@ export interface ClockTransition {
   vectorAfter: number[];
 }
 
+export interface ChainAction {
+  targetId: string;
+  content: string;
+  simulatedDelayMs?: number;
+  afterReceiveDelayMs?: number;
+}
+
 export interface ProtocolMessage {
   messageId: string;
   senderId: string;
@@ -16,11 +23,14 @@ export interface ProtocolMessage {
   lamportTimestamp: number;
   vectorTimestamp: number[];
   simulatedDelayMs?: number | null;
+  epoch?: number;
+  chainAction?: ChainAction;
   sentAtIso: string;
 }
 
 export interface ClockEventLog {
   eventId: string;
+  epoch: number;
   processId: string;
   processName: string;
   eventType: EventType;
@@ -45,5 +55,6 @@ export interface ProcessStatus {
   vector: number[];
   autoEnabled: boolean;
   connected: boolean;
+  epoch?: number;
   updatedAtIso: string;
 }
