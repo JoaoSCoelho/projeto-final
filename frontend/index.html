@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Relógios Lógicos (Lamport & Vetorial) — UFBA SisDis</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div class="container">
+      <header class="header">
+        <div>
+          <h1>Sistema Distribuído com Relógios Lógicos</h1>
+          <p class="subtitle">
+            UFBA — Fundamentos de Sistemas Distribuídos | MQTT Público (<code id="broker-label">test.mosquitto.org</code>)
+          </p>
+        </div>
+        <div class="header-actions">
+          <span id="connection-badge" class="badge badge-offline">Conectando SSE...</span>
+          <button id="btn-toggle-auto" class="btn btn-secondary">
+            Automático: Ativo
+          </button>
+          <button id="btn-reset" class="btn btn-danger">
+            Zerar Relógios
+          </button>
+        </div>
+      </header>
+
+      <!-- Estado em tempo real dos 3 microsserviços independentes -->
+      <section class="section">
+        <h2 class="section-title">Estado Atual dos Microsserviços (P1, P2, P3)</h2>
+        <div id="process-cards" class="cards-grid"></div>
+      </section>
+
+      <!-- Controles manuais e cenários prontos para demonstração -->
+      <section class="controls-grid">
+        <div class="panel">
+          <h2 class="section-title">Disparar Envio de Mensagem MQTT</h2>
+          <form id="send-form" class="send-form">
+            <div class="form-row">
+              <label>
+                Origem
+                <select id="select-from">
+                  <option value="P1">P1 (Python - Sensor)</option>
+                  <option value="P2">P2 (Python - Atuador)</option>
+                  <option value="P3">P3 (Express/TS - Central)</option>
+                </select>
+              </label>
+              <label>
+                Destino
+                <select id="select-to">
+                  <option value="P3">P3 (Unicast)</option>
+                  <option value="P2">P2 (Unicast)</option>
+                  <option value="P1">P1 (Unicast)</option>
+                  <option value="ALL">TODOS (Multicast)</option>
+                </select>
+              </label>
+            </div>
+            <div class="form-row">
+              <label class="grow">
+                Conteúdo da Mensagem (opcional)
+                <input
+                  id="input-content"
+                  type="text"
+                  placeholder="Ex.: Leitura crítica 30.2°C"
+                />
+              </label>
+              <button type="submit" class="btn btn-primary">
+                Enviar via MQTT
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <div class="panel">
+          <h2 class="section-title">Cenários Guiados (Causalidade vs. Concorrência)</h2>
+          <p class="panel-help">
+            Dispare cenários controlados para comprovar as propriedades dos Relógios Vetoriais:
+          </p>
+          <div class="scenario-buttons">
+            <button id="btn-scenario-causal" class="btn btn-causal">
+              Gerar Relação Causal (a &rarr; b)
+            </button>
+            <button id="btn-scenario-concurrent" class="btn btn-concurrent">
+              Gerar Eventos Concorrentes (a &#8741; b)
+            </button>
+          </div>
+          <p id="scenario-feedback" class="scenario-feedback"></p>
+        </div>
+      </section>
+
+      <!-- Analisador de Causalidade e Concorrência entre 2 eventos selecionados -->
+      <section class="panel analyzer-panel">
+        <div class="analyzer-header">
+          <div>
+            <h2 class="section-title">Verificador Formal de Causalidade (a &rarr; b vs. a &#8741; b)</h2>
+            <p class="panel-help">
+              Clique nos botões <strong>[A]</strong> e <strong>[B]</strong> na tabela abaixo para comparar os vetores de quaisquer dois eventos.
+            </p>
+          </div>
+          <button id="btn-clear-selection" class="btn btn-small">Limpar Seleção</button>
+        </div>
+        <div id="causality-result" class="causality-box">
+          Selecione dois eventos (A e B) na tabela para comparar seus Relógios de Lamport e Vetoriais.
+        </div>
+      </section>
+
+      <!-- Tabela Consolidada de Eventos -->
+      <section class="panel">
+        <div class="table-header">
+          <h2 class="section-title">
+            Linha do Tempo Consolidada de Eventos (<span id="event-count">0</span>)
+          </h2>
+          <div class="filter-group">
+            <label>
+              Filtrar Processo:
+              <select id="filter-process">
+                <option value="ALL">Todos (P1, P2, P3)</option>
+                <option value="P1">Apenas P1</option>
+                <option value="P2">Apenas P2</option>
+                <option value="P3">Apenas P3</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div class="table-wrapper">
+          <table class="events-table">
+            <thead>
+              <tr>
+                <th>Comparar</th>
+                <th>Evento / Hora</th>
+                <th>Processo</th>
+                <th>Tipo de Evento</th>
+                <th>Conteúdo / ID da Mensagem</th>
+                <th>Lamport (L<sub>i</sub>)</th>
+                <th>Relógio Vetorial (Antes &rarr; Depois)</th>
+              </tr>
+            </thead>
+            <tbody id="events-tbody">
+              <tr>
+                <td colspan="7" class="empty-row">
+                  Aguardando eventos dos microsserviços...
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

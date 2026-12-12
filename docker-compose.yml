@@ -1,0 +1,89 @@
+services:
+  p1-python:
+    build:
+      context: ./backend-python
+      dockerfile: Dockerfile
+    container_name: sisdis-p1-python
+    restart: unless-stopped
+    environment:
+      PROCESS_ID: "P1"
+      PROCESS_INDEX: "0"
+      PROCESS_NAME: "Sensor Ambiental (Python)"
+      TOTAL_PROCESSES: "3"
+      MQTT_BROKER_HOST: "${MQTT_BROKER_HOST:-test.mosquitto.org}"
+      MQTT_FALLBACK_HOST: "${MQTT_FALLBACK_HOST:-broker.emqx.io}"
+      MQTT_BROKER_PORT: "${MQTT_BROKER_PORT:-1883}"
+      MQTT_TOPIC_PREFIX: "${MQTT_TOPIC_PREFIX:-ufba/sisdis/2026-2/relogios-logicos-iot}"
+      AUTO_EVENTS_ENABLED: "${AUTO_EVENTS_ENABLED:-true}"
+      AUTO_INTERVAL_MIN_MS: "${AUTO_INTERVAL_MIN_MS:-6000}"
+      AUTO_INTERVAL_MAX_MS: "${AUTO_INTERVAL_MAX_MS:-11000}"
+      NETWORK_DELAY_MIN_MS: "${NETWORK_DELAY_MIN_MS:-400}"
+      NETWORK_DELAY_MAX_MS: "${NETWORK_DELAY_MAX_MS:-2200}"
+    networks:
+      - sisdis-net
+
+  p2-python:
+    build:
+      context: ./backend-python
+      dockerfile: Dockerfile
+    container_name: sisdis-p2-python
+    restart: unless-stopped
+    environment:
+      PROCESS_ID: "P2"
+      PROCESS_INDEX: "1"
+      PROCESS_NAME: "Atuador de Controle (Python)"
+      TOTAL_PROCESSES: "3"
+      MQTT_BROKER_HOST: "${MQTT_BROKER_HOST:-test.mosquitto.org}"
+      MQTT_FALLBACK_HOST: "${MQTT_FALLBACK_HOST:-broker.emqx.io}"
+      MQTT_BROKER_PORT: "${MQTT_BROKER_PORT:-1883}"
+      MQTT_TOPIC_PREFIX: "${MQTT_TOPIC_PREFIX:-ufba/sisdis/2026-2/relogios-logicos-iot}"
+      AUTO_EVENTS_ENABLED: "${AUTO_EVENTS_ENABLED:-true}"
+      AUTO_INTERVAL_MIN_MS: "${AUTO_INTERVAL_MIN_MS:-6000}"
+      AUTO_INTERVAL_MAX_MS: "${AUTO_INTERVAL_MAX_MS:-11000}"
+      NETWORK_DELAY_MIN_MS: "${NETWORK_DELAY_MIN_MS:-400}"
+      NETWORK_DELAY_MAX_MS: "${NETWORK_DELAY_MAX_MS:-2200}"
+    networks:
+      - sisdis-net
+
+  p3-express:
+    build:
+      context: ./backend-express
+      dockerfile: Dockerfile
+    container_name: sisdis-p3-express
+    restart: unless-stopped
+    ports:
+      - "${EXPRESS_PORT:-3001}:3001"
+    environment:
+      PORT: "3001"
+      PROCESS_ID: "P3"
+      PROCESS_INDEX: "2"
+      PROCESS_NAME: "Controlador Central (Express/TS)"
+      TOTAL_PROCESSES: "3"
+      MQTT_BROKER_HOST: "${MQTT_BROKER_HOST:-test.mosquitto.org}"
+      MQTT_FALLBACK_HOST: "${MQTT_FALLBACK_HOST:-broker.emqx.io}"
+      MQTT_BROKER_PORT: "${MQTT_BROKER_PORT:-1883}"
+      MQTT_TOPIC_PREFIX: "${MQTT_TOPIC_PREFIX:-ufba/sisdis/2026-2/relogios-logicos-iot}"
+      AUTO_EVENTS_ENABLED: "${AUTO_EVENTS_ENABLED:-true}"
+      AUTO_INTERVAL_MIN_MS: "${AUTO_INTERVAL_MIN_MS:-6000}"
+      AUTO_INTERVAL_MAX_MS: "${AUTO_INTERVAL_MAX_MS:-11000}"
+      NETWORK_DELAY_MIN_MS: "${NETWORK_DELAY_MIN_MS:-400}"
+      NETWORK_DELAY_MAX_MS: "${NETWORK_DELAY_MAX_MS:-2200}"
+    networks:
+      - sisdis-net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: sisdis-frontend
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+    depends_on:
+      - p3-express
+    networks:
+      - sisdis-net
+
+networks:
+  sisdis-net:
+    driver: bridge
