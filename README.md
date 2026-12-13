@@ -7,8 +7,8 @@
 - Integrante 1 — João Victor Santana Coelho
 - Integrante 2 — David Sampaio Moura
 - Integrante 3 — Ícaro Iene da Silva Dias
-- Integrante 4 - Rafael Silva Santana 
-- Integrante 5 - Guilherme Antônio Mercês Silva
+- Integrante 4 — Rafael Silva Santana 
+- Integrante 5 — Guilherme Antônio Mercês Silva
 
 | Nota: Este README.md e documentação interna dos arquivos de código foram feitos com ajuda de IA generativa (Antigravity)
 
