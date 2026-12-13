@@ -1,17 +1,4 @@
-"""
-Implementação dos Relógios Lógicos de Lamport e Relógios Vetoriais.
 
-Regras formais implementadas (conforme especificação da disciplina):
-1. Evento Interno ou Envio:
-   - Lamport:  L_i = L_i + 1
-   - Vetorial: V_i[i] = V_i[i] + 1
-2. Recebimento de mensagem com (L_m, V_m):
-   - Lamport:  L_i = max(L_i, L_m) + 1
-   - Vetorial: V_i[k] = max(V_i[k], V_m[k]) para todo k, e depois V_i[i] = V_i[i] + 1
-
-Utiliza threading.Lock para garantir atomicidade e evitar condições de corrida
-entre threads de rede MQTT, timers de atraso simulado e loop automático.
-"""
 
 from dataclasses import dataclass
 import threading
@@ -122,7 +109,7 @@ class LogicalClocks:
             for idx, v in enumerate(received_vector)
         ]
 
-        with self._lock:
+        with self._lock: # paho-mqtt, múltiplos threading.Timer e thread de loop de eventos automáticos
             lamport_before = self._lamport
             vector_before = list(self._vector)
 
