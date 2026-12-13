@@ -1,14 +1,16 @@
 # Sistema Distribuído de Troca de Mensagens com Relógios Lógicos
 
-**Universidade Federal da Bahia (UFBA) — DCI/IC**  
 **Disciplina:** Fundamentos de Sistemas Distribuídos (2026.2)  
-**Docente:** Prof. Raimundo J. de A. Macêdo
 
 ## Equipe
 
-- Integrante 1 — *(preencher nome completo)*
-- Integrante 2 — *(preencher nome completo)*
-- Integrante 3 — *(preencher nome completo)*
+- Integrante 1 — João Victor Santana Coelho
+- Integrante 2 — David Sampaio Moura
+- Integrante 3 — Ícaro Iene da Silva Dias
+- Integrante 4 - Rafael Silva Santana 
+- Integrante 5 - Guilherme Antônio Mercês Silva
+
+| Nota: Este README.md e documentação interna dos arquivos de código foram feitos com ajuda de IA generativa (Antigravity)
 
 ---
 

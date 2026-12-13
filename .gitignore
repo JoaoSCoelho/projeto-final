@@ -1,10 +1,7 @@
-# Dependências Node.js
 node_modules/
 dist/
 build/
 .vite/
-
-# Ambientes e cache Python
 __pycache__/
 *.py[cod]
 *$py.class
@@ -12,12 +9,8 @@ __pycache__/
 venv/
 env/
 *.egg-info/
-
-# Variáveis de ambiente locais
 .env
 .env.local
-
-# Logs e arquivos de sistema
 *.log
 npm-debug.log*
 .DS_Store
