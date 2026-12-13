@@ -56,5 +56,7 @@ export interface ProcessStatus {
   autoEnabled: boolean;
   connected: boolean;
   epoch?: number;
+  // Identificador da execução do contêiner (P1/P2), usado para detectar reinícios
+  instanceId?: string;
   updatedAtIso: string;
 }
