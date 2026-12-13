@@ -4,7 +4,7 @@ services:
     container_name: sisdis-mosquitto
     restart: unless-stopped
     ports:
-      - "${MQTT_EXTERNAL_PORT:-1883}:1883"
+      - "127.0.0.1:${MQTT_EXTERNAL_PORT:-1883}:1883"
     volumes:
       - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
     healthcheck:
@@ -30,7 +30,6 @@ services:
       PROCESS_NAME: "Sensor Ambiental (Python)"
       TOTAL_PROCESSES: "3"
       MQTT_BROKER_HOST: "${MQTT_BROKER_HOST:-mqtt-broker}"
-      MQTT_FALLBACK_HOST: "${MQTT_FALLBACK_HOST:-}"
       MQTT_BROKER_PORT: "${MQTT_BROKER_PORT:-1883}"
       MQTT_TOPIC_PREFIX: "${MQTT_TOPIC_PREFIX:-ufba/sisdis/2026-2/relogios-logicos-iot}"
       AUTO_EVENTS_ENABLED: "${AUTO_EVENTS_ENABLED:-true}"
@@ -38,6 +37,11 @@ services:
       AUTO_INTERVAL_MAX_MS: "${AUTO_INTERVAL_MAX_MS:-11000}"
       NETWORK_DELAY_MIN_MS: "${NETWORK_DELAY_MIN_MS:-400}"
       NETWORK_DELAY_MAX_MS: "${NETWORK_DELAY_MAX_MS:-2200}"
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/mqtt-connected-p1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     networks:
       - sisdis-net
 
@@ -56,7 +60,6 @@ services:
       PROCESS_NAME: "Atuador de Controle (Python)"
       TOTAL_PROCESSES: "3"
       MQTT_BROKER_HOST: "${MQTT_BROKER_HOST:-mqtt-broker}"
-      MQTT_FALLBACK_HOST: "${MQTT_FALLBACK_HOST:-}"
       MQTT_BROKER_PORT: "${MQTT_BROKER_PORT:-1883}"
       MQTT_TOPIC_PREFIX: "${MQTT_TOPIC_PREFIX:-ufba/sisdis/2026-2/relogios-logicos-iot}"
       AUTO_EVENTS_ENABLED: "${AUTO_EVENTS_ENABLED:-true}"
@@ -64,6 +67,11 @@ services:
       AUTO_INTERVAL_MAX_MS: "${AUTO_INTERVAL_MAX_MS:-11000}"
       NETWORK_DELAY_MIN_MS: "${NETWORK_DELAY_MIN_MS:-400}"
       NETWORK_DELAY_MAX_MS: "${NETWORK_DELAY_MAX_MS:-2200}"
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/mqtt-connected-p2 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     networks:
       - sisdis-net
 
@@ -85,7 +93,6 @@ services:
       PROCESS_NAME: "Controlador Central (Express/TS)"
       TOTAL_PROCESSES: "3"
       MQTT_BROKER_HOST: "${MQTT_BROKER_HOST:-mqtt-broker}"
-      MQTT_FALLBACK_HOST: "${MQTT_FALLBACK_HOST:-}"
       MQTT_BROKER_PORT: "${MQTT_BROKER_PORT:-1883}"
       MQTT_TOPIC_PREFIX: "${MQTT_TOPIC_PREFIX:-ufba/sisdis/2026-2/relogios-logicos-iot}"
       AUTO_EVENTS_ENABLED: "${AUTO_EVENTS_ENABLED:-true}"
@@ -112,6 +119,11 @@ services:
     depends_on:
       p3-express:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     networks:
       - sisdis-net
 

@@ -25,11 +25,10 @@ const PROCESS_INDEX = Number(process.env.PROCESS_INDEX ?? DEFAULT_INDEX);
 const PROCESS_NAME =
   process.env.PROCESS_NAME || "Controlador Central (Express/TS)";
 
-const MQTT_BROKER_HOST = (process.env.MQTT_BROKER_HOST || "test.mosquitto.org").trim();
-const MQTT_FALLBACK_HOST = (process.env.MQTT_FALLBACK_HOST || "").trim();
+const MQTT_BROKER_HOST = (process.env.MQTT_BROKER_HOST || "localhost").trim();
 const MQTT_BROKER_PORT = Number(process.env.MQTT_BROKER_PORT || 1883);
-let activeBrokerUrl = `mqtt://${MQTT_BROKER_HOST}:${MQTT_BROKER_PORT}`;
-let activeBrokerLabel = activeBrokerUrl;
+// Broker único e fixo: todos os processos devem usar o mesmo broker configurado
+const BROKER_URL = `mqtt://${MQTT_BROKER_HOST}:${MQTT_BROKER_PORT}`;
 const MQTT_TOPIC_PREFIX = (
   process.env.MQTT_TOPIC_PREFIX || "ufba/sisdis/2026-2/relogios-logicos-iot"
 ).replace(/\/+$/, "");
@@ -134,66 +133,11 @@ function randomChoice<T>(items: T[]): T {
 }
 
 // ---------------------------------------------------------------------------
-// Conexão com o Broker MQTT (Local no Docker ou Público com Contingência)
+// Conexão com o Broker MQTT (endereço único definido por variáveis de ambiente)
 // ---------------------------------------------------------------------------
 const clientId = `sisdis-${PROCESS_ID.toLowerCase()}-${crypto.randomBytes(4).toString("hex")}`;
 let mqttClient: MqttClient | null = null;
 let mqttConnected = false;
-
-function probeBroker(url: string, timeoutMs = 4000): Promise<boolean> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const probe = mqtt.connect(url, {
-      clientId: `sisdis-probe-${PROCESS_ID.toLowerCase()}-${crypto.randomBytes(3).toString("hex")}`,
-      clean: true,
-      reconnectPeriod: 0,
-      connectTimeout: timeoutMs,
-    });
-
-    const finish = (ok: boolean) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      probe.end(true);
-      resolve(ok);
-    };
-
-    const timer = setTimeout(() => finish(false), timeoutMs);
-    probe.on("connect", () => finish(true));
-    probe.on("error", () => finish(false));
-    probe.on("close", () => finish(false));
-  });
-}
-
-async function resolveBrokerUrl(): Promise<string> {
-  const primaryUrl = `mqtt://${MQTT_BROKER_HOST}:${MQTT_BROKER_PORT}`;
-  if (!MQTT_FALLBACK_HOST || MQTT_FALLBACK_HOST === MQTT_BROKER_HOST) {
-    activeBrokerUrl = primaryUrl;
-    activeBrokerLabel = primaryUrl;
-    return primaryUrl;
-  }
-
-  if (await probeBroker(primaryUrl)) {
-    activeBrokerUrl = primaryUrl;
-    activeBrokerLabel = primaryUrl;
-    return primaryUrl;
-  }
-
-  const fallbackUrl = `mqtt://${MQTT_FALLBACK_HOST}:${MQTT_BROKER_PORT}`;
-  console.warn(
-    `[${PROCESS_ID}] Aviso: Broker primário ${primaryUrl} indisponível/sobrecarregado no momento. ` +
-      `Alternando para broker MQTT de contingência: ${fallbackUrl}`
-  );
-  if (await probeBroker(fallbackUrl)) {
-    activeBrokerUrl = fallbackUrl;
-    activeBrokerLabel = `${fallbackUrl} (contingência de ${MQTT_BROKER_HOST})`;
-    return fallbackUrl;
-  }
-
-  activeBrokerUrl = primaryUrl;
-  activeBrokerLabel = primaryUrl;
-  return primaryUrl;
-}
 
 function publishMqtt(topic: string, payload: unknown): boolean {
   if (!mqttClient || !mqttConnected) {
@@ -433,12 +377,16 @@ function deliverReceivedMessage(
       ? `De ${senderId} -> TODOS (${PROCESS_ID})`
       : `De ${senderId} -> ${PROCESS_ID}`;
 
+  // Validação estrita: o vetor recebido é repassado sem coerção (ex.: "3" ou true
+  // não viram números válidos), para que clocks.ts rejeite entradas não numéricas
   let transition: ClockTransition;
+  let receivedVector: number[];
   try {
     transition = clocks.onReceiveEvent(
       payload.lamportTimestamp,
-      payload.vectorTimestamp.map(Number)
+      payload.vectorTimestamp
     );
+    receivedVector = [...payload.vectorTimestamp];
   } catch (err) {
     console.warn(
       `[${PROCESS_ID}] Mensagem MQTT com timestamp inválido ignorada (${payload.messageId}):`,
@@ -454,7 +402,7 @@ function deliverReceivedMessage(
     peerInfo,
     payload.content || "",
     payload.lamportTimestamp,
-    payload.vectorTimestamp.map(Number),
+    receivedVector,
     delayMs
   );
 
@@ -479,11 +427,111 @@ function deliverReceivedMessage(
 }
 
 // ---------------------------------------------------------------------------
+// Reset Global e Detecção de Reinício de Contêiner
+// ---------------------------------------------------------------------------
+
+/**
+ * Inicia uma nova época: zera os relógios de todos os processos, cancela entregas
+ * pendentes e limpa o histórico. Usado pelo botão "Zerar Relógios" e quando um
+ * processo reinicia (seu relógio voltaria a zero no meio de uma época, quebrando
+ * a monotonicidade de V[i] e gerando comparações causais falsas no painel).
+ */
+function resetAllClocks(): number {
+  cancelAllPendingTimers();
+  clockEpoch += 1;
+  eventHistory.length = 0;
+  seenEventKeys.clear();
+  clocks.reset();
+
+  // Zera imediatamente o estado em cache de todos os nós para feedback instantâneo na UI
+  for (const pid of ALL_PROCESS_IDS) {
+    const current = processStatuses.get(pid);
+    if (current) {
+      const zeroed: ProcessStatus = {
+        ...current,
+        lamport: 0,
+        vector: new Array<number>(TOTAL_PROCESSES).fill(0),
+        epoch: clockEpoch,
+        updatedAtIso: new Date().toISOString(),
+      };
+      processStatuses.set(pid, zeroed);
+      broadcastSse("status", zeroed);
+    }
+  }
+
+  publishMqtt(TOPIC_CONTROL_ALL, {
+    action: "RESET_CLOCK",
+    epoch: clockEpoch,
+    originProcessId: PROCESS_ID,
+  });
+  broadcastSse("reset", { epoch: clockEpoch });
+  return clockEpoch;
+}
+
+// Última instância (instanceId) conhecida de cada processo Python
+const knownInstanceIds = new Map<string, string>();
+
+/** Retorna o motivo do reinício detectado, ou null se o status for consistente. */
+function detectRestart(status: ProcessStatus, remoteEpoch: number | null): string | null {
+  // P1/P2 reiniciado: o contêiner novo publica um instanceId diferente
+  if (typeof status.instanceId === "string") {
+    const previous = knownInstanceIds.get(status.processId);
+    knownInstanceIds.set(status.processId, status.instanceId);
+    if (previous !== undefined && previous !== status.instanceId) {
+      return `${status.processId} reiniciou (instância ${previous} -> ${status.instanceId})`;
+    }
+  }
+
+  // P3 reiniciou e os demais seguem em uma época posterior
+  if (remoteEpoch !== null && remoteEpoch > clockEpoch) {
+    // Adota a época vigente para que o reset seguinte use uma época maior que a de todos
+    clockEpoch = remoteEpoch;
+    return `${PROCESS_ID} reiniciou (época ${remoteEpoch} informada por ${status.processId})`;
+  }
+
+  // P3 reiniciou na mesma época: um nó remoto já viu V[P3] maior que o próprio V[P3],
+  // o que é impossível numa execução válida (V_j[j] >= V_k[j] para todo k)
+  if (
+    remoteEpoch === clockEpoch &&
+    Array.isArray(status.vector) &&
+    typeof status.vector[PROCESS_INDEX] === "number" &&
+    status.vector[PROCESS_INDEX] > clocks.snapshot().vector[PROCESS_INDEX]
+  ) {
+    return `${PROCESS_ID} reiniciou (${status.processId} já viu V[${PROCESS_INDEX}]=${status.vector[PROCESS_INDEX]})`;
+  }
+
+  return null;
+}
+
+function handleTelemetryStatus(status: ProcessStatus): void {
+  if (status.processId === PROCESS_ID) {
+    return; // eco do próprio status de P3
+  }
+  const remoteEpoch = typeof status.epoch === "number" ? status.epoch : null;
+
+  const restartReason = detectRestart(status, remoteEpoch);
+  if (restartReason) {
+    const newEpoch = resetAllClocks();
+    console.log(
+      `[${PROCESS_ID}] Reinício detectado: ${restartReason}. Relógios de todos reiniciados (época ${newEpoch}).`
+    );
+    return;
+  }
+
+  // Status de época antiga (ex.: nó que ainda não processou o RESET_CLOCK) não é armazenado
+  if (remoteEpoch !== null && remoteEpoch < clockEpoch) {
+    return;
+  }
+
+  processStatuses.set(status.processId, status);
+  broadcastSse("status", status);
+}
+
+// ---------------------------------------------------------------------------
 // Inicialização e Eventos do Cliente MQTT
 // ---------------------------------------------------------------------------
-async function initMqtt(): Promise<void> {
-  const chosenUrl = await resolveBrokerUrl();
-  const client = mqtt.connect(chosenUrl, {
+function initMqtt(): void {
+  const client = mqtt.connect(BROKER_URL, {
     clientId,
     clean: true,
     reconnectPeriod: 2000,
@@ -493,7 +541,7 @@ async function initMqtt(): Promise<void> {
 
   client.on("connect", () => {
     mqttConnected = true;
-    console.log(`[${PROCESS_ID}] Conectado ao broker MQTT ${activeBrokerUrl}`);
+    console.log(`[${PROCESS_ID}] Conectado ao broker MQTT ${BROKER_URL}`);
 
     client.subscribe(
       [
@@ -511,7 +559,7 @@ async function initMqtt(): Promise<void> {
           return;
         }
         updateOwnStatus();
-        broadcastSse("broker", { brokerUrl: activeBrokerLabel });
+        broadcastSse("broker", { brokerUrl: BROKER_URL });
         // Solicita que P1 e P2 publiquem seus status atuais e sincronizem a época
         publishMqtt(TOPIC_CONTROL_ALL, {
           action: "SYNC_STATUS",
@@ -561,12 +609,7 @@ async function initMqtt(): Promise<void> {
 
     if (topic === TOPIC_TELEMETRY_STATUS) {
       if (typeof parsed.processId === "string") {
-        const status = parsed as unknown as ProcessStatus;
-        if (typeof status.epoch === "number" && status.epoch < clockEpoch) {
-          return;
-        }
-        processStatuses.set(status.processId, status);
-        broadcastSse("status", status);
+        handleTelemetryStatus(parsed as unknown as ProcessStatus);
       }
       return;
     }
@@ -577,7 +620,7 @@ async function initMqtt(): Promise<void> {
   });
 }
 
-void initMqtt();
+initMqtt();
 
 function handleControlCommand(cmd: Record<string, unknown>): void {
   // Evita reprocessar comandos em broadcast originados pelo próprio P3
@@ -644,7 +687,7 @@ app.get("/api/health", (_req: Request, res: Response) => {
     ok: true,
     processId: PROCESS_ID,
     mqttConnected,
-    broker: activeBrokerLabel,
+    broker: BROKER_URL,
     epoch: clockEpoch,
   });
 });
@@ -654,7 +697,7 @@ app.get("/api/state", (_req: Request, res: Response) => {
     Boolean
   );
   res.json({
-    brokerUrl: activeBrokerLabel,
+    brokerUrl: BROKER_URL,
     topicPrefix: MQTT_TOPIC_PREFIX,
     autoEnabled,
     epoch: clockEpoch,
@@ -676,7 +719,7 @@ app.get("/api/stream", (req: Request, res: Response) => {
     `data: ${JSON.stringify({
       type: "init",
       data: {
-        brokerUrl: activeBrokerLabel,
+        brokerUrl: BROKER_URL,
         topicPrefix: MQTT_TOPIC_PREFIX,
         autoEnabled,
         epoch: clockEpoch,
@@ -810,35 +853,8 @@ app.post("/api/actions/auto", (req: Request, res: Response) => {
 
 // Reinicia relógios de todos os processos, cancela timers pendentes e limpa histórico
 app.post("/api/actions/reset", (_req: Request, res: Response) => {
-  cancelAllPendingTimers();
-  clockEpoch += 1;
-  eventHistory.length = 0;
-  seenEventKeys.clear();
-  clocks.reset();
-
-  // Zera imediatamente o estado em cache de todos os nós para feedback instantâneo na UI
-  for (const pid of ALL_PROCESS_IDS) {
-    const current = processStatuses.get(pid);
-    if (current) {
-      const zeroed: ProcessStatus = {
-        ...current,
-        lamport: 0,
-        vector: new Array<number>(TOTAL_PROCESSES).fill(0),
-        epoch: clockEpoch,
-        updatedAtIso: new Date().toISOString(),
-      };
-      processStatuses.set(pid, zeroed);
-      broadcastSse("status", zeroed);
-    }
-  }
-
-  publishMqtt(TOPIC_CONTROL_ALL, {
-    action: "RESET_CLOCK",
-    epoch: clockEpoch,
-    originProcessId: PROCESS_ID,
-  });
-  broadcastSse("reset", { epoch: clockEpoch });
-  res.json({ ok: true, epoch: clockEpoch });
+  const epoch = resetAllClocks();
+  res.json({ ok: true, epoch });
 });
 
 // Cenário Guiado 1: Demonstração de Relação Causal (P1 -> P3 -> P2)
@@ -910,7 +926,7 @@ const server = app.listen(PORT, "0.0.0.0", () => {
     `=== Iniciando Microsserviço Express/TS [${PROCESS_ID}] - ${PROCESS_NAME} ===`
   );
   console.log(
-    `[${PROCESS_ID}] API HTTP/SSE escutando em http://0.0.0.0:${PORT} | Broker primário: mqtt://${MQTT_BROKER_HOST}:${MQTT_BROKER_PORT}`
+    `[${PROCESS_ID}] API HTTP/SSE escutando em http://0.0.0.0:${PORT} | Broker MQTT: ${BROKER_URL}`
   );
 });
 

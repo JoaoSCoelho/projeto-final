@@ -9,6 +9,7 @@ configurado inteiramente por variáveis de ambiente para isolamento em contêine
 from datetime import datetime, timezone
 import json
 import os
+from pathlib import Path
 import random
 import signal
 import threading
@@ -43,10 +44,8 @@ class DistributedPythonNode:
             "PROCESS_NAME", default_names.get(self.process_id, f"Nó {self.process_id} (Python)")
         )
 
-        self.broker_host: str = os.getenv("MQTT_BROKER_HOST", "test.mosquitto.org").strip()
-        self.fallback_broker_host: str = os.getenv("MQTT_FALLBACK_HOST", "").strip()
+        self.broker_host: str = os.getenv("MQTT_BROKER_HOST", "localhost").strip()
         self.broker_port: int = int(os.getenv("MQTT_BROKER_PORT", "1883"))
-        self.active_broker_host: str = self.broker_host
         self.topic_prefix: str = os.getenv(
             "MQTT_TOPIC_PREFIX", "ufba/sisdis/2026-2/relogios-logicos-iot"
         ).rstrip("/")
@@ -72,8 +71,17 @@ class DistributedPythonNode:
         self._timers_lock = threading.Lock()
         self._pending_timers: Set[threading.Timer] = set()
         self._epoch: int = 0
+        # Identificador desta execução do contêiner: após um reinício o contador de eventos
+        # volta a 1, e o sufixo evita colisão de eventId com eventos já registrados em P3
+        self._instance_id: str = uuid.uuid4().hex[:4]
         self._stop_event = threading.Event()
         self._connected = False
+        # Arquivo-sentinela usado pelo healthcheck do contêiner (`test -f /tmp/mqtt-connected-p1`):
+        # existe somente enquanto há conexão MQTT ativa com o broker. O nome inclui o processo
+        # para que P1 e P2 rodando no mesmo host (execução local) não apaguem o arquivo um do outro
+        self.health_file = Path(
+            os.getenv("HEALTH_FILE", f"/tmp/mqtt-connected-{self.process_id.lower()}")
+        )
 
         # Tópicos MQTT
         self.topic_unicast = f"{self.topic_prefix}/msg/{self.process_id}"
@@ -119,6 +127,25 @@ class DistributedPythonNode:
         with self._timers_lock:
             self._pending_timers.add(timer)
         timer.start()
+
+    # -------------------------------------------------------------------------
+    # Sinalização de saúde para o healthcheck do contêiner
+    # -------------------------------------------------------------------------
+    def _mark_healthy(self) -> None:
+        try:
+            self.health_file.touch(exist_ok=True)
+        except OSError as exc:
+            print(
+                f"[{self.process_id}] Aviso: não foi possível criar {self.health_file} ({exc})",
+                flush=True,
+            )
+
+    def _clear_health(self) -> None:
+        try:
+            self.health_file.unlink()
+        except OSError:
+            # Arquivo inexistente ou sem permissão: nada a fazer
+            pass
 
     # -------------------------------------------------------------------------
     # Geração de mensagens temáticas simples de IoT para facilitar entendimento
@@ -235,7 +262,7 @@ class DistributedPythonNode:
                 "targetId": resolved_target,
                 "content": resolved_content,
                 "lamportTimestamp": transition.lamport_after,
-                "vectorTimestamp": transition.vector_after,
+                "vectorTimestamp": list(transition.vector_after),
                 "simulatedDelayMs": simulated_delay_ms,
                 "epoch": self._epoch,
                 "sentAtIso": now_iso(),
@@ -356,7 +383,7 @@ class DistributedPythonNode:
         delay_ms: int = 0,
     ) -> Dict[str, Any]:
         return {
-            "eventId": f"evt-{self.process_id}-{transition.event_number:04d}",
+            "eventId": f"evt-{self.process_id}-{self._instance_id}-{transition.event_number:04d}",
             "epoch": self._epoch,
             "processId": self.process_id,
             "processName": self.process_name,
@@ -366,8 +393,8 @@ class DistributedPythonNode:
             "content": content,
             "lamportBefore": transition.lamport_before,
             "lamportAfter": transition.lamport_after,
-            "vectorBefore": transition.vector_before,
-            "vectorAfter": transition.vector_after,
+            "vectorBefore": list(transition.vector_before),
+            "vectorAfter": list(transition.vector_after),
             "receivedLamport": received_lamport,
             "receivedVector": received_vector,
             "delayMs": delay_ms,
@@ -415,6 +442,8 @@ class DistributedPythonNode:
             "autoEnabled": self.auto_enabled,
             "connected": True,
             "epoch": self._epoch,
+            # Permite a P3 detectar reinício do contêiner (instância nova = relógios zerados)
+            "instanceId": self._instance_id,
             "updatedAtIso": now_iso(),
         }
         self.client.publish(self.topic_telemetry_status, json.dumps(status_payload), qos=1)
@@ -435,16 +464,18 @@ class DistributedPythonNode:
         )
         if is_failure:
             self._connected = False
+            self._clear_health()
             print(
                 f"[{self.process_id}] Falha na conexão com o broker MQTT "
-                f"{self.active_broker_host}:{self.broker_port} (reason={reason_code})",
+                f"{self.broker_host}:{self.broker_port} (reason={reason_code})",
                 flush=True,
             )
             return
 
         self._connected = True
+        self._mark_healthy()
         print(
-            f"[{self.process_id}] Conectado ao broker MQTT {self.active_broker_host}:{self.broker_port} "
+            f"[{self.process_id}] Conectado ao broker MQTT {self.broker_host}:{self.broker_port} "
             f"(reason={reason_code})",
             flush=True,
         )
@@ -467,6 +498,7 @@ class DistributedPythonNode:
         properties: Any = None,
     ) -> None:
         self._connected = False
+        self._clear_health()
         if not self._stop_event.is_set():
             print(
                 f"[{self.process_id}] Desconectado do broker MQTT (reason={reason_code}). "
@@ -521,7 +553,9 @@ class DistributedPythonNode:
             self._cancel_pending_timers()
             with self._op_lock:
                 requested_epoch = cmd.get("epoch")
-                if isinstance(requested_epoch, int) and requested_epoch > self._epoch:
+                # ">=": se um SYNC_STATUS já adotou esta época, o reset só zera os relógios
+                # (sem avançar a época de novo e se dessincronizar de P3)
+                if isinstance(requested_epoch, int) and requested_epoch >= self._epoch:
                     self._epoch = requested_epoch
                 else:
                     self._epoch += 1
@@ -562,82 +596,26 @@ class DistributedPythonNode:
                 target = random.choice(self.other_process_ids + ["ALL"])
                 self.execute_send_event(target_id=target)
 
-    def _probe_broker(self, host: str, port: int, timeout_sec: float = 4.0) -> bool:
-        """Testa handshake MQTT (CONNACK) rapidamente antes de fixar o broker ativo."""
-        done = threading.Event()
-        result = {"ok": False}
-
-        probe = mqtt.Client(
-            callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-            client_id=f"sisdis-probe-{self.process_id.lower()}-{uuid.uuid4().hex[:6]}",
-            clean_session=True,
-        )
-
-        def on_conn(cl: Any, ud: Any, fl: Any, rc: Any, pr: Any = None) -> None:
-            is_failure = bool(getattr(rc, "is_failure", False)) or (
-                isinstance(rc, int) and rc != 0
-            )
-            result["ok"] = not is_failure
-            done.set()
-
-        def on_disc(cl: Any, ud: Any, df: Any, rc: Any, pr: Any = None) -> None:
-            if not result["ok"]:
-                done.set()
-
-        probe.on_connect = on_conn
-        probe.on_disconnect = on_disc
-        try:
-            probe.connect(host, port, keepalive=15)
-            probe.loop_start()
-            done.wait(timeout_sec)
-        except Exception:
-            result["ok"] = False
-        finally:
-            try:
-                probe.loop_stop()
-                probe.disconnect()
-            except Exception:
-                pass
-        return result["ok"]
-
-    def _select_broker_host(self) -> str:
-        # Se não há fallback configurado (ex.: broker local no Docker Compose), conecta direto
-        if not self.fallback_broker_host or self.fallback_broker_host == self.broker_host:
-            return self.broker_host
-
-        if self._probe_broker(self.broker_host, self.broker_port):
-            return self.broker_host
-
-        print(
-            f"[{self.process_id}] Aviso: Broker primário {self.broker_host}:{self.broker_port} "
-            f"indisponível/sobrecarregado no momento. Alternando para broker MQTT "
-            f"de contingência: {self.fallback_broker_host}:{self.broker_port}",
-            flush=True,
-        )
-        if self._probe_broker(self.fallback_broker_host, self.broker_port):
-            return self.fallback_broker_host
-
-        return self.broker_host
-
     def run(self) -> None:
         print(
             f"=== Iniciando Microsserviço Python [{self.process_id}] - {self.process_name} ===",
             flush=True,
         )
         print(
-            f"[{self.process_id}] Broker MQTT primário: {self.broker_host}:{self.broker_port} | "
+            f"[{self.process_id}] Broker MQTT: {self.broker_host}:{self.broker_port} | "
             f"Prefixo: {self.topic_prefix}",
             flush=True,
         )
+        # Remove sentinela antiga (ex.: contêiner reiniciado) antes da primeira conexão
+        self._clear_health()
 
         while not self._stop_event.is_set():
             try:
-                self.active_broker_host = self._select_broker_host()
-                self.client.connect(self.active_broker_host, self.broker_port, keepalive=45)
+                self.client.connect(self.broker_host, self.broker_port, keepalive=45)
                 break
             except Exception as exc:
                 print(
-                    f"[{self.process_id}] Falha ao conectar em {self.active_broker_host}:{self.broker_port} "
+                    f"[{self.process_id}] Falha ao conectar em {self.broker_host}:{self.broker_port} "
                     f"({exc}). Nova tentativa em 3s...",
                     flush=True,
                 )
@@ -655,6 +633,7 @@ class DistributedPythonNode:
             self._cancel_pending_timers()
             self.client.loop_stop()
             self.client.disconnect()
+            self._clear_health()
             print(f"[{self.process_id}] Processo encerrado.", flush=True)
 
     def stop(self) -> None:

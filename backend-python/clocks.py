@@ -31,8 +31,10 @@ class ClockTransition:
     event_number: int
     lamport_before: int
     lamport_after: int
-    vector_before: List[int]
-    vector_after: List[int]
+    # Tuplas (e não listas) para que a transição seja de fato imutável:
+    # frozen=True só impede reatribuir o campo, não alterar o conteúdo de uma lista
+    vector_before: Tuple[int, ...]
+    vector_after: Tuple[int, ...]
 
 
 class LogicalClocks:
@@ -67,7 +69,7 @@ class LogicalClocks:
         """Atualiza os relógios para um evento local (interno)."""
         with self._lock:
             lamport_before = self._lamport
-            vector_before = list(self._vector)
+            vector_before = tuple(self._vector)
 
             # Regra de Lamport: L_i = L_i + 1
             self._lamport += 1
@@ -80,7 +82,7 @@ class LogicalClocks:
                 lamport_before=lamport_before,
                 lamport_after=self._lamport,
                 vector_before=vector_before,
-                vector_after=list(self._vector),
+                vector_after=tuple(self._vector),
             )
 
     def on_send_event(self) -> ClockTransition:
@@ -90,7 +92,7 @@ class LogicalClocks:
         """
         with self._lock:
             lamport_before = self._lamport
-            vector_before = list(self._vector)
+            vector_before = tuple(self._vector)
 
             # Regra de Lamport: L_i = L_i + 1 antes do envio
             self._lamport += 1
@@ -103,7 +105,7 @@ class LogicalClocks:
                 lamport_before=lamport_before,
                 lamport_after=self._lamport,
                 vector_before=vector_before,
-                vector_after=list(self._vector),
+                vector_after=tuple(self._vector),
             )
 
     def on_receive_event(
@@ -124,7 +126,7 @@ class LogicalClocks:
 
         with self._lock:
             lamport_before = self._lamport
-            vector_before = list(self._vector)
+            vector_before = tuple(self._vector)
 
             # Regra de Lamport: L_i = max(L_i, L_m) + 1
             self._lamport = max(self._lamport, validated_lamport) + 1
@@ -142,5 +144,5 @@ class LogicalClocks:
                 lamport_before=lamport_before,
                 lamport_after=self._lamport,
                 vector_before=vector_before,
-                vector_after=list(self._vector),
+                vector_after=tuple(self._vector),
             )
